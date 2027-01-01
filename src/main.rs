@@ -1,18 +1,25 @@
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::vec;
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Sender};
 use std::{
-    env,
+    env, fs,
     io::Write,
     process::{Command, ExitCode},
     thread,
 };
 
 fn main() -> ExitCode {
-    let Some(cmd_args) = parse_args() else {
-        return ExitCode::FAILURE;
+    let cmd_args = match parse_args() {
+        Ok(cmd_args) => cmd_args,
+        Err(err) => {
+            eprintln!("{}", err);
+            eprintln!();
+            print_help(std::io::stderr());
+
+            return ExitCode::FAILURE;
+        }
     };
 
     if cmd_args.help {
@@ -23,7 +30,7 @@ fn main() -> ExitCode {
     if !cmd_args.no_update {
         println!("running `brew update`");
 
-        let _stdout = match run_brew(vec!["update"]) {
+        let _stdout = match run_brew(&["update"]) {
             Ok(o) => o,
             Err(e) => {
                 eprintln!("`brew update` failed: {}", e);
@@ -32,164 +39,140 @@ fn main() -> ExitCode {
         };
     }
 
-    let brew_args = if cmd_args.cask {
-        vec!["list", "--cask"]
+    let brew_args: &[&str] = if cmd_args.cask {
+        &["list", "--cask"]
     } else {
-        vec!["leaves"]
+        &["leaves"]
     };
 
-    let stdout = match run_brew(brew_args.clone()) {
+    let stdout = match run_brew(brew_args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("`{}` failed: {}", brew_args.join(" "), e);
+
             return ExitCode::FAILURE;
         }
     };
 
-    let mut formulae_names: Vec<String> = stdout
+    let mut formula_names: Vec<String> = stdout
         .lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
 
-    // sort in place
-    formulae_names.sort();
+    formula_names.sort();
 
-    let formulaes = process_via_workers(
-        formulae_names,
-        move |f| get_formulae_versions(f.to_string(), cmd_args.cask),
+    let formulae = process_via_workers(
+        formula_names,
+        move |f| get_formula_versions(f.to_string(), cmd_args.cask),
         None,
     );
 
-    let mut need_update: Vec<Formulae> = vec![];
-    let mut up_to_date: Vec<Formulae> = vec![];
-    let mut unknowns: Vec<Formulae> = vec![];
+    let mut need_update: Vec<Formula> = vec![];
+    let mut up_to_date: Vec<Formula> = vec![];
+    let mut unknowns: Vec<Formula> = vec![];
 
-    for formulae in formulaes.into_iter() {
-        match (&formulae.installed, &formulae.latest) {
-            (None, _) => unknowns.push(formulae),
-            (Some(c), Some(l)) if c == l => up_to_date.push(formulae),
-            _ => need_update.push(formulae),
+    for formula in formulae {
+        match (&formula.installed, &formula.latest) {
+            (None, _) => unknowns.push(formula),
+            (Some(c), Some(l)) if c == l => up_to_date.push(formula),
+            _ => need_update.push(formula),
         }
     }
 
     print_table("Need to update: ", need_update, false);
 
-    print_table("Up to update: ", up_to_date, true);
+    print_table("Up to date: ", up_to_date, true);
 
     print_table("Unknowns: ", unknowns, true);
 
     ExitCode::SUCCESS
 }
 
+#[derive(Default)]
 struct CmdArgs {
     help: bool,
     no_update: bool,
     cask: bool,
 }
 
-fn parse_args() -> Option<CmdArgs> {
-    let mut cmd_args = CmdArgs {
-        help: false,
-        no_update: false,
-        cask: false,
-    };
+fn parse_args() -> Result<CmdArgs> {
+    let mut cmd_args = CmdArgs::default();
 
-    let args: Vec<String> = env::args().skip(1).collect();
-
-    for arg in args.iter() {
-        if arg == "--help" {
-            cmd_args.help = true;
-        } else if arg == "--no-update" {
-            cmd_args.no_update = true;
-        } else if arg == "--cask" {
-            cmd_args.cask = true;
-        } else {
-            eprintln!("unknown flag: {}", arg);
-            eprintln!();
-            print_help(std::io::stderr());
-
-            return None;
+    for arg in env::args().skip(1) {
+        match arg.as_str() {
+            "--help" => cmd_args.help = true,
+            "--no-update" => cmd_args.no_update = true,
+            "--cask" => cmd_args.cask = true,
+            _ => bail!("unknown flag: {}", arg),
         }
     }
 
-    Some(cmd_args)
+    Ok(cmd_args)
 }
 
-fn run_brew(args: Vec<&str>) -> Result<String, String> {
-    let output = match Command::new("brew").args(args).output() {
-        Ok(o) => o,
-        Err(e) => {
-            return Err(e.to_string());
-        }
-    };
+fn run_brew(args: &[&str]) -> Result<String> {
+    let output = Command::new("brew")
+        .args(args)
+        .output()
+        .context("failed to run `brew`")?;
 
     if !output.status.success() {
-        return Err(format!("returns non zero exit code: {}", output.status));
+        bail!("returns non zero exit code: {}", output.status);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
 
     Ok(stdout)
 }
 
 fn process_via_workers(
     data: Vec<String>,
-    get: impl Fn(&String) -> Formulae + Send + Sync + 'static,
+    get: impl Fn(&str) -> Formula + Sync,
     worker_num: Option<usize>,
-) -> Vec<Formulae> {
-    let worker_count = worker_num.unwrap_or_else(|| {
-        thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8)
-    });
+) -> Vec<Formula> {
+    let worker_count =
+        worker_num.unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get()));
 
-    let get = Arc::new(get);
+    let queue = Mutex::new(data.into_iter().enumerate().collect::<VecDeque<_>>());
 
-    let mut handlers = vec![];
     let (tx, rx) = mpsc::channel();
 
-    let indexed: VecDeque<(usize, String)> = data.into_iter().enumerate().collect();
-    let queue = Arc::new(Mutex::new(indexed));
+    thread::scope(|s| {
+        for _ in 0..worker_count {
+            let result_tx = tx.clone();
 
-    for _wc in 1..=worker_count {
-        let get = Arc::clone(&get);
-        let tx1 = tx.clone();
-        let queue1 = Arc::clone(&queue);
-
-        handlers.push(thread::spawn(move || {
-            // single worker
-            loop {
-                let val = queue1
-                    .lock()
-                    .unwrap_or_else(|queue| queue.into_inner())
-                    .pop_front();
-
-                match val {
-                    Some((idx, val)) => {
-                        let formulae = get(&val);
-                        tx1.send((idx, formulae)).unwrap();
-                    }
-                    None => break,
-                }
-            }
-        }));
-    }
-
-    for handler in handlers.into_iter() {
-        handler.join().unwrap();
-    }
+            s.spawn(|| worker_loop(&queue, &get, result_tx));
+        }
+    });
 
     drop(tx);
 
-    let mut result: Vec<(usize, Formulae)> = rx.into_iter().collect();
+    let mut result: Vec<_> = rx.into_iter().collect();
     result.sort_by_key(|(idx, _)| *idx);
-
     result.into_iter().map(|(_, f)| f).collect()
 }
 
+fn worker_loop(
+    queue: &Mutex<VecDeque<(usize, String)>>,
+    get: &impl Fn(&str) -> Formula,
+    result_tx: Sender<(usize, Formula)>,
+) {
+    loop {
+        let Some((idx, val)) = queue
+            .lock()
+            .unwrap_or_else(|queue| queue.into_inner())
+            .pop_front()
+        else {
+            break;
+        };
+
+        result_tx.send((idx, get(&val))).unwrap();
+    }
+}
+
 fn print_help(mut out: impl Write) {
-    let _ = writeln!(out, "brew-outdate: list oudated package from brew");
+    let _ = writeln!(out, "brew-outdated: list outdated package from brew");
     let _ = writeln!(out, "version: {}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(out, "usage: brew-outdate [flags]");
     let _ = writeln!(out, "   flags:");
@@ -198,12 +181,12 @@ fn print_help(mut out: impl Write) {
     let _ = writeln!(out, "      --help");
 }
 
-fn max_width(formulaes: &[Formulae], get: impl Fn(&Formulae) -> &str) -> usize {
-    formulaes.iter().map(|f| get(f).len()).max().unwrap_or(0)
+fn max_width(formulae: &[Formula], get: impl Fn(&Formula) -> &str) -> usize {
+    formulae.iter().map(|f| get(f).len()).max().unwrap_or(0)
 }
 
 fn terminal_width() -> Option<usize> {
-    let env_cols = std::env::var("COLUMNS")
+    let env_cols = env::var("COLUMNS")
         .ok()
         .and_then(|c| c.parse::<usize>().ok());
 
@@ -211,24 +194,14 @@ fn terminal_width() -> Option<usize> {
         return Some(w);
     }
 
-    let tty = std::fs::File::open("/dev/tty").ok()?;
-    let out = std::process::Command::new("stty")
-        .arg("size")
-        .stdin(tty)
-        .output()
-        .ok()?;
+    let tty = fs::File::open("/dev/tty").ok()?;
+    let out = Command::new("stty").arg("size").stdin(tty).output().ok()?;
 
-    let tty_cols = String::from_utf8_lossy(&out.stdout)
+    String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .nth(1)?
         .parse()
-        .ok();
-
-    if let Some(w) = tty_cols {
-        return Some(w);
-    }
-
-    None
+        .ok()
 }
 
 /// Shorten long hex commit hashes (e.g. cask `1.2.3,<sha>`) to 7 chars like git.
@@ -258,8 +231,8 @@ impl Widths {
     const LATEST_GAP: usize = 3;
     const DIFF_GAP: usize = 3;
 
-    fn new(fs: &[Formulae]) -> Self {
-        let col = |header: &str, get: fn(&Formulae) -> &str| {
+    fn new(fs: &[Formula]) -> Self {
+        let col = |header: &str, get: fn(&Formula) -> &str| {
             max_width(fs, get).max(header.len()) + Self::PAD
         };
         Self {
@@ -280,15 +253,15 @@ impl Widths {
     }
 }
 
-fn print_table(title: &str, mut formulaes: Vec<Formulae>, only_installed: bool) {
-    if formulaes.is_empty() {
+fn print_table(title: &str, mut formulae: Vec<Formula>, only_installed: bool) {
+    if formulae.is_empty() {
         return;
     }
 
     if let Some(term) = terminal_width()
-        && Widths::new(&formulaes).total(only_installed) > term
+        && Widths::new(&formulae).total(only_installed) > term
     {
-        for f in &mut formulaes {
+        for f in &mut formulae {
             f.installed = f.installed.as_deref().map(shorten_hashes);
             f.latest = f.latest.as_deref().map(shorten_hashes);
         }
@@ -298,12 +271,12 @@ fn print_table(title: &str, mut formulaes: Vec<Formulae>, only_installed: bool) 
         name: name_width,
         installed: installed_width,
         latest: latest_width,
-    } = Widths::new(&formulaes);
+    } = Widths::new(&formulae);
 
     println!("{}", title);
     println!();
     if only_installed {
-        println!("{:<name_width$} {:<installed_width$}", "Name", "Installed",);
+        println!("{:<name_width$} {:<installed_width$}", "Name", "Installed");
     } else {
         println!(
             "{:<name_width$} {:<installed_width$}   {:<latest_width$}   Version Diff",
@@ -311,17 +284,17 @@ fn print_table(title: &str, mut formulaes: Vec<Formulae>, only_installed: bool) 
         );
     }
 
-    for f in &formulaes {
+    for f in &formulae {
         if only_installed {
             println!(
                 "{:<name_width$} {:<installed_width$}",
-                f.name.clone(),
+                f.name,
                 f.installed.as_deref().unwrap_or("-"),
             );
         } else {
             println!(
                 "{:<name_width$} {:<installed_width$}   {:<latest_width$}   {}",
-                f.name.clone(),
+                f.name,
                 f.installed.as_deref().unwrap_or("-"),
                 f.latest.as_deref().unwrap_or("-"),
                 f.version_diff()
@@ -331,14 +304,14 @@ fn print_table(title: &str, mut formulaes: Vec<Formulae>, only_installed: bool) 
     println!();
 }
 
-struct Formulae {
+struct Formula {
     name: String,
     installed: Option<String>,
     latest: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VersionDiff {
+enum VersionDiff {
     Missing,
     Unparsable,
     NoChange,
@@ -365,21 +338,17 @@ impl std::fmt::Display for VersionDiff {
     }
 }
 
-impl Formulae {
-    fn new(name: String, installed: Option<String>, latest: Option<String>) -> Formulae {
-        Formulae {
+impl Formula {
+    fn new(name: String, installed: Option<String>, latest: Option<String>) -> Self {
+        Formula {
             name,
             installed,
             latest,
         }
     }
 
-    fn unknown(name: String) -> Formulae {
-        Formulae {
-            name,
-            installed: None,
-            latest: None,
-        }
+    fn unknown(name: String) -> Self {
+        Self::new(name, None, None)
     }
 
     /// Classifies the change between the installed and latest version.
@@ -453,54 +422,39 @@ fn parse_version_numbers(v: &str) -> Option<(Vec<u64>, u64)> {
         .split(['.', '-'])
         .map(|p| p.parse().ok())
         .collect::<Option<Vec<u64>>>()?;
+
     Some((nums, rev))
 }
 
-fn get_formulae_versions(formulae: String, is_cask: bool) -> Formulae {
-    let mut brew_args = vec!["info", "--json=v2"];
+fn fetch_versions(name: &str, is_cask: bool) -> Result<(Option<String>, Option<String>)> {
+    let mut args = vec!["info", "--json=v2"];
     if is_cask {
-        brew_args.push("--cask")
+        args.push("--cask");
     }
-    brew_args.push(&formulae);
+    args.push(name);
 
-    let stdout = match run_brew(brew_args) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!(
-                "failed to get info for formulae: {}, error: {}",
-                formulae, e
-            );
+    let json: Value = serde_json::from_str(&run_brew(&args)?).context("invalid json")?;
 
-            return Formulae::unknown(formulae);
-        }
+    let (inst, latest) = if is_cask {
+        ("/casks/0/installed", "/casks/0/version")
+    } else {
+        (
+            "/formulae/0/installed/0/version",
+            "/formulae/0/versions/stable",
+        )
     };
 
-    match serde_json::from_str::<Value>(&stdout) {
-        Ok(json) => {
-            let installed = if is_cask {
-                json["casks"][0]["installed"]
-                    .as_str()
-                    .map(|s| s.to_string())
-            } else {
-                json["formulae"][0]["installed"][0]["version"]
-                    .as_str()
-                    .map(|s| s.to_string())
-            };
+    let get = |p| json.pointer(p).and_then(Value::as_str).map(String::from);
 
-            let latest = if is_cask {
-                json["casks"][0]["version"].as_str().map(|s| s.to_string())
-            } else {
-                json["formulae"][0]["versions"]["stable"]
-                    .as_str()
-                    .map(|s| s.to_string())
-            };
+    Ok((get(inst), get(latest)))
+}
 
-            Formulae::new(formulae, installed, latest)
-        }
+fn get_formula_versions(name: String, is_cask: bool) -> Formula {
+    match fetch_versions(&name, is_cask) {
+        Ok((i, l)) => Formula::new(name, i, l),
         Err(e) => {
-            eprintln!("failed to parse json: {}", e);
-
-            Formulae::unknown(formulae)
+            eprintln!("{}: {:#}", name, e);
+            Formula::unknown(name)
         }
     }
 }
@@ -511,7 +465,7 @@ mod tests {
     use rand::Rng;
     use std::time::Duration;
 
-    fn get_formulae_mock(formulae: String) -> Formulae {
+    fn get_formula_mock(formulae: String) -> Formula {
         let wait_mili: u32 = rand::thread_rng().gen_range(200..1500);
 
         println!("Processing: {}\t\twait: {:<5} mili", formulae, wait_mili);
@@ -520,7 +474,7 @@ mod tests {
 
         let prob = rand::random::<f64>();
         if prob <= 0.1 {
-            return Formulae {
+            return Formula {
                 name: formulae,
                 installed: None,
                 latest: None,
@@ -528,14 +482,14 @@ mod tests {
         }
 
         if (0.1..=0.75).contains(&prob) {
-            return Formulae {
+            return Formula {
                 name: formulae,
                 installed: Some("1.0.3".to_string()),
                 latest: Some("1.0.3".to_string()),
             };
         }
 
-        Formulae {
+        Formula {
             name: formulae,
             installed: Some("2.5.3".to_string()),
             latest: Some("2.8.11".to_string()),
@@ -546,15 +500,15 @@ mod tests {
     fn test_process_via_workers() {
         let vals: Vec<String> = (1..=18).map(|n| n.to_string()).collect();
 
-        let result = process_via_workers(vals.clone(), |f| get_formulae_mock(f.to_string()), None);
+        let result = process_via_workers(vals.clone(), |f| get_formula_mock(f.to_string()), None);
 
-        assert!(vals.len() == result.len());
+        assert_eq!(vals.len(), result.len());
 
         assert!(result.iter().map(|f| &f.name).eq(vals.iter()));
     }
 
     fn diff(a: &str, b: &str) -> VersionDiff {
-        Formulae {
+        Formula {
             name: "test".into(),
             installed: Some(a.into()),
             latest: Some(b.into()),
@@ -575,5 +529,54 @@ mod tests {
         assert_eq!(diff("1.2.3_1", "1.2.3_1"), VersionDiff::NoChange);
         assert_eq!(diff("1.2.3", "1.3.0"), VersionDiff::Minor);
         assert_eq!(diff("2.0", "1.9"), VersionDiff::Downgrade);
+    }
+
+    #[test]
+    fn shorten_hashes_truncates_long_hex() {
+        assert_eq!(shorten_hashes("1.2.3,abcdef1234567890"), "1.2.3,abcdef1");
+    }
+
+    #[test]
+    fn shorten_hashes_truncates_every_hash_part() {
+        assert_eq!(shorten_hashes("abcdef1234,1234567890ab"), "abcdef1,1234567");
+    }
+
+    #[test]
+    fn shorten_hashes_keeps_short_or_non_hex_parts() {
+        // exactly 7 chars: not shortened
+        assert_eq!(shorten_hashes("1.2.3,abc1234"), "1.2.3,abc1234");
+        // long but not hex
+        assert_eq!(shorten_hashes("1.2.3,ghijklmnop"), "1.2.3,ghijklmnop");
+        // no comma
+        assert_eq!(shorten_hashes("157.0"), "157.0");
+    }
+
+    #[test]
+    fn parse_version_numbers_plain() {
+        assert_eq!(parse_version_numbers("1.2.3"), Some((vec![1, 2, 3], 0)));
+        assert_eq!(
+            parse_version_numbers("7.1.2-27"),
+            Some((vec![7, 1, 2, 27], 0))
+        );
+    }
+
+    #[test]
+    fn parse_version_numbers_handles_prefix_revision_and_build() {
+        assert_eq!(
+            parse_version_numbers("v9.4.1_2,44384"),
+            Some((vec![9, 4, 1], 2))
+        );
+        assert_eq!(parse_version_numbers(" v1.0 "), Some((vec![1, 0], 0)));
+        assert_eq!(
+            parse_version_numbers("3.23.12,abc"),
+            Some((vec![3, 23, 12], 0))
+        );
+    }
+
+    #[test]
+    fn parse_version_numbers_rejects_non_numeric() {
+        assert_eq!(parse_version_numbers("1.2.3-beta"), None);
+        assert_eq!(parse_version_numbers("1.2.3_x"), None);
+        assert_eq!(parse_version_numbers(""), None);
     }
 }
