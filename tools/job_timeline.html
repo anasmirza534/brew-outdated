@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Worker timeline</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --surface: #ffffff;
+    --text: #191919;
+    --text-2: #666666;
+    --grid: #e6e6e6;
+    --lane: #f3f3f3;
+    --bar: #257de0;
+    --on-bar: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --surface: #191919;
+      --text: #efefef;
+      --text-2: #9c9c9c;
+      --grid: #2e2e2e;
+      --lane: #232323;
+      --bar: #338ced;
+      --on-bar: #0d0d0d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    background: var(--surface); color: var(--text);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 16px; font-weight: 600; margin: 0 0 4px; }
+  .summary { color: var(--text-2); margin: 0 0 20px; font-variant-numeric: tabular-nums; }
+  .loader { color: var(--text-2); margin-bottom: 16px; }
+  .loader[hidden] { display: none; }
+
+  .chart { display: grid; grid-template-columns: 48px 1fr; }
+  .labels { padding-top: 24px; }
+  .labels div {
+    height: 32px; display: flex; align-items: center;
+    color: var(--text-2); font-size: 12px;
+  }
+  .plot { position: relative; }
+  .axis { position: relative; height: 24px; }
+  .tick {
+    position: absolute; top: 0; transform: translateX(-50%);
+    font-size: 11px; color: var(--text-2); font-variant-numeric: tabular-nums;
+  }
+  .tick:first-child { transform: none; }
+  .gridlines { position: absolute; inset: 24px 0 0 0; pointer-events: none; }
+  .gridlines i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--grid); }
+  .rows { position: relative; }
+  .lane { position: relative; height: 32px; }
+  .life {
+    position: absolute; top: 2px; bottom: 2px;
+    background: var(--lane); border-radius: 4px;
+  }
+  .job {
+    position: absolute; top: 7px; height: 18px; min-width: 3px;
+    background: var(--bar); color: var(--on-bar);
+    border-radius: 4px; padding: 0 6px;
+    font-size: 11px; line-height: 18px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .job:hover, .job:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
+
+  #tip {
+    position: fixed; z-index: 10; pointer-events: none;
+    background: var(--text); color: var(--surface);
+    padding: 6px 10px; border-radius: 6px; font-size: 12px;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+    opacity: 0; transition: opacity 80ms;
+  }
+  #tip.on { opacity: 1; }
+  #tip b { font-weight: 600; }
+
+  details { margin-top: 24px; }
+  summary { cursor: pointer; color: var(--text-2); }
+  table { border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 3px 16px 3px 0; border-bottom: 1px solid var(--grid); }
+  th { color: var(--text-2); font-weight: 500; }
+</style>
+</head>
+<body>
+  <h1>Worker timeline</h1>
+  <p class="summary" id="summary"></p>
+
+  <div class="loader" id="loader" hidden>
+    Could not fetch <code>job_log.json</code> (browsers block this on <code>file://</code>).
+    Pick the file: <input type="file" id="file" accept=".json,application/json">
+    or run <code>python3 -m http.server</code> in this folder.
+  </div>
+
+  <div class="chart" id="chart" hidden>
+    <div class="labels" id="labels"></div>
+    <div class="plot">
+      <div class="axis" id="axis"></div>
+      <div class="gridlines" id="grid"></div>
+      <div class="rows" id="rows"></div>
+    </div>
+  </div>
+
+  <details id="tableWrap" hidden>
+    <summary>Table view</summary>
+    <table>
+      <thead><tr><th>Worker</th><th>Job</th><th>Start (ms)</th><th>End (ms)</th><th>Duration (ms)</th></tr></thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </details>
+
+  <div id="tip" role="tooltip"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const tip = $("tip");
+
+function niceStep(total, target = 8) {
+  const raw = total / target;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+}
+
+function parse(log) {
+  const workers = new Map();
+  const get = (id) => {
+    if (!workers.has(id)) workers.set(id, { id, start: null, end: null, jobs: [] });
+    return workers.get(id);
+  };
+  let total = 0;
+  for (const e of log) {
+    const w = get(e.worker_id);
+    if (e.event === "started") w.start = e.at_ms;
+    else if (e.event === "exited") { w.end = e.at_ms; total = Math.max(total, e.at_ms); }
+    else if (e.event === "job_ran") {
+      w.jobs.push({ name: e.job, start: e.start_ms, end: e.end_ms });
+      total = Math.max(total, e.end_ms);
+    }
+  }
+  for (const w of workers.values()) {
+    w.start ??= 0;
+    w.end ??= total;
+    w.jobs.sort((a, b) => a.start - b.start);
+  }
+  return { workers: [...workers.values()].sort((a, b) => a.id - b.id), total: total || 1 };
+}
+
+function showTip(ev, html) {
+  tip.innerHTML = html;
+  tip.classList.add("on");
+  const pad = 12;
+  const x = Math.min(ev.clientX + pad, innerWidth - tip.offsetWidth - pad);
+  const y = ev.clientY + pad + tip.offsetHeight > innerHeight ? ev.clientY - tip.offsetHeight - pad : ev.clientY + pad;
+  tip.style.left = x + "px";
+  tip.style.top = y + "px";
+}
+
+function render(log) {
+  const { workers, total } = parse(log);
+  const pct = (ms) => (ms / total) * 100;
+
+  const allJobs = workers.flatMap((w) => w.jobs.map((j) => ({ ...j, worker: w.id })));
+  const busy = allJobs.reduce((s, j) => s + (j.end - j.start), 0);
+  const util = busy / (workers.length * total);
+  $("summary").textContent =
+    `${workers.length} workers · ${allJobs.length} jobs · ${total} ms wall time · ${(util * 100).toFixed(0)}% busy`;
+
+  // axis + gridlines
+  const step = niceStep(total);
+  let axis = "", grid = "";
+  for (let t = 0; t <= total; t += step) {
+    axis += `<span class="tick" style="left:${pct(t)}%">${t}</span>`;
+    grid += `<i style="left:${pct(t)}%"></i>`;
+  }
+  $("axis").innerHTML = axis;
+  $("grid").innerHTML = grid;
+
+  // lanes
+  $("labels").innerHTML = workers.map((w) => `<div>W${w.id}</div>`).join("");
+  $("rows").replaceChildren(...workers.map((w) => {
+    const lane = document.createElement("div");
+    lane.className = "lane";
+
+    const life = document.createElement("div");
+    life.className = "life";
+    life.style.left = pct(w.start) + "%";
+    life.style.width = pct(w.end - w.start) + "%";
+    lane.append(life);
+
+    for (const j of w.jobs) {
+      const el = document.createElement("div");
+      el.className = "job";
+      el.tabIndex = 0;
+      el.textContent = j.name;
+      el.style.left = `calc(${pct(j.start)}% + 1px)`;
+      el.style.width = `calc(${pct(j.end - j.start)}% - 2px)`;
+      const html = `<b>${j.name}</b><br>worker W${w.id}<br>${j.start} → ${j.end} ms<br>${j.end - j.start} ms`;
+      el.addEventListener("mousemove", (ev) => showTip(ev, html));
+      el.addEventListener("mouseleave", () => tip.classList.remove("on"));
+      el.addEventListener("focus", () => {
+        const r = el.getBoundingClientRect();
+        showTip({ clientX: r.left, clientY: r.bottom }, html);
+      });
+      el.addEventListener("blur", () => tip.classList.remove("on"));
+      lane.append(el);
+    }
+    return lane;
+  }));
+
+  // table view
+  $("tbody").innerHTML = allJobs
+    .sort((a, b) => a.start - b.start)
+    .map((j) => `<tr><td>W${j.worker}</td><td>${j.name}</td><td>${j.start}</td><td>${j.end}</td><td>${j.end - j.start}</td></tr>`)
+    .join("");
+
+  $("chart").hidden = false;
+  $("tableWrap").hidden = false;
+  $("loader").hidden = true;
+}
+
+$("file").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  if (f) render(JSON.parse(await f.text()));
+});
+
+fetch("job_log.json")
+  .then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); })
+  .then(render)
+  .catch(() => { $("loader").hidden = false; });
+</script>
+</body>
+</html>

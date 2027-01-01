@@ -1,13 +1,15 @@
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use serde_json::Value;
-use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
 use std::{
+    collections::VecDeque,
     env, fs,
     io::Write,
     process::{Command, ExitCode},
+    sync::Mutex,
     thread,
+    time::Instant,
 };
 
 fn main() -> ExitCode {
@@ -62,11 +64,17 @@ fn main() -> ExitCode {
 
     formula_names.sort();
 
-    let formulae = process_via_workers(
+    let (formulae, job_log) = process_via_workers(
         formula_names,
         move |f| get_formula_versions(f.to_string(), cmd_args.cask),
         None,
     );
+
+    if let Some(log_path) = cmd_args.log_path
+        && let Err(e) = fs::write(log_path, serde_json::to_string_pretty(&job_log).unwrap())
+    {
+        eprintln!("failed to write job log: {}", e);
+    }
 
     let mut need_update: Vec<Formula> = vec![];
     let mut up_to_date: Vec<Formula> = vec![];
@@ -94,6 +102,7 @@ struct CmdArgs {
     help: bool,
     no_update: bool,
     cask: bool,
+    log_path: Option<String>,
 }
 
 fn parse_args() -> Result<CmdArgs> {
@@ -104,7 +113,16 @@ fn parse_args() -> Result<CmdArgs> {
             "--help" => cmd_args.help = true,
             "--no-update" => cmd_args.no_update = true,
             "--cask" => cmd_args.cask = true,
-            _ => bail!("unknown flag: {}", arg),
+            other => {
+                if let Some(path) = other.strip_prefix("--log-path=") {
+                    if path.is_empty() {
+                        bail!("--log-path needs a value");
+                    }
+                    cmd_args.log_path = Some(path.into());
+                } else {
+                    bail!("unknown flag: {}", other);
+                }
+            }
         }
     }
 
@@ -126,38 +144,82 @@ fn run_brew(args: &[&str]) -> Result<String> {
     Ok(stdout)
 }
 
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum WorkerEvent {
+    Started {
+        at_ms: u128,
+    },
+    JobRan {
+        job: String,
+        start_ms: u128,
+        end_ms: u128,
+    },
+    Exited {
+        at_ms: u128,
+    },
+}
+
+#[derive(Serialize)]
+struct JobLog {
+    worker_id: usize,
+
+    #[serde(flatten)]
+    event: WorkerEvent,
+}
+
 fn process_via_workers(
     data: Vec<String>,
     get: impl Fn(&str) -> Formula + Sync,
     worker_num: Option<usize>,
-) -> Vec<Formula> {
+) -> (Vec<Formula>, Vec<JobLog>) {
     let worker_count =
         worker_num.unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get()));
 
     let queue = Mutex::new(data.into_iter().enumerate().collect::<VecDeque<_>>());
 
+    let (log_tx, log_rx) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
 
     thread::scope(|s| {
-        for _ in 0..worker_count {
+        for worker_id in 1..=worker_count {
+            let log_result_tx = log_tx.clone();
             let result_tx = tx.clone();
+            let (queue, get) = (&queue, &get);
 
-            s.spawn(|| worker_loop(&queue, &get, result_tx));
+            s.spawn(move || worker_loop(worker_id, queue, get, result_tx, log_result_tx));
         }
     });
 
+    drop(log_tx);
     drop(tx);
+
+    let job_log: Vec<_> = log_rx.into_iter().collect();
 
     let mut result: Vec<_> = rx.into_iter().collect();
     result.sort_by_key(|(idx, _)| *idx);
-    result.into_iter().map(|(_, f)| f).collect()
+
+    (result.into_iter().map(|(_, f)| f).collect(), job_log)
 }
 
 fn worker_loop(
+    worker_id: usize,
     queue: &Mutex<VecDeque<(usize, String)>>,
     get: &impl Fn(&str) -> Formula,
     result_tx: Sender<(usize, Formula)>,
+    log_result_tx: Sender<JobLog>,
 ) {
+    let start = Instant::now();
+
+    log_result_tx
+        .send(JobLog {
+            worker_id,
+            event: WorkerEvent::Started {
+                at_ms: start.elapsed().as_millis(),
+            },
+        })
+        .unwrap();
+
     loop {
         let Some((idx, val)) = queue
             .lock()
@@ -167,8 +229,30 @@ fn worker_loop(
             break;
         };
 
+        let job_start = start.elapsed().as_millis();
+
         result_tx.send((idx, get(&val))).unwrap();
+
+        log_result_tx
+            .send(JobLog {
+                worker_id,
+                event: WorkerEvent::JobRan {
+                    job: val,
+                    start_ms: job_start,
+                    end_ms: start.elapsed().as_millis(),
+                },
+            })
+            .unwrap();
     }
+
+    log_result_tx
+        .send(JobLog {
+            worker_id,
+            event: WorkerEvent::Exited {
+                at_ms: start.elapsed().as_millis(),
+            },
+        })
+        .unwrap();
 }
 
 fn print_help(mut out: impl Write) {
@@ -176,8 +260,9 @@ fn print_help(mut out: impl Write) {
     let _ = writeln!(out, "version: {}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(out, "usage: brew-outdate [flags]");
     let _ = writeln!(out, "   flags:");
-    let _ = writeln!(out, "      --cask");
     let _ = writeln!(out, "      --no-update");
+    let _ = writeln!(out, "      --cask");
+    let _ = writeln!(out, "      --log-path=<path-to-file>");
     let _ = writeln!(out, "      --help");
 }
 
@@ -500,7 +585,8 @@ mod tests {
     fn test_process_via_workers() {
         let vals: Vec<String> = (1..=18).map(|n| n.to_string()).collect();
 
-        let result = process_via_workers(vals.clone(), |f| get_formula_mock(f.to_string()), None);
+        let (result, _log_result) =
+            process_via_workers(vals.clone(), |f| get_formula_mock(f.to_string()), None);
 
         assert_eq!(vals.len(), result.len());
 

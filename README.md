@@ -46,7 +46,19 @@ brew-outdated [flags]
 
 - `--cask`: check installed casks instead of formulae
 - `--no-update`: skip running `brew update` first
+- `--log-path=<file>`: write a per-worker job timeline as JSON
 - `--help`: show usage
+
+## Visualize
+
+Write the timeline into `tools/`, then serve it and open the page:
+
+```sh
+brew-outdated --log-path=tools/job_log.json
+python3 -m http.server -d tools
+```
+
+Open http://localhost:8000/job_timeline.html
 
 ## License
 
